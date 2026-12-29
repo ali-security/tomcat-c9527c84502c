@@ -18,6 +18,17 @@ language: java
 jdk: oraclejdk11
 arch: arm64
 
+# One job running all three connectors exceeds the Travis time limit, so each
+# connector runs in its own job. The JDK 17/21 jobs run the JRE-version
+# dependent suites (compat, webresources, endpoints) on newer JDKs.
+env:
+  jobs:
+    - TEST_NIO=true TEST_NIO2=false TEST_APR=false
+    - TEST_NIO=false TEST_NIO2=true TEST_APR=false
+    - TEST_NIO=false TEST_NIO2=false TEST_APR=true
+    - TEST_NIO=true TEST_NIO2=false TEST_APR=false JDK_MAJOR=17 TEST_NAME="**/util/compat/Test*.java,**/webresources/Test*.java,**/util/net/Test*Endpoint*.java"
+    - TEST_NIO=true TEST_NIO2=false TEST_APR=false JDK_MAJOR=21 TEST_NAME="**/util/compat/Test*.java,**/webresources/Test*.java,**/util/net/Test*Endpoint*.java"
+
 addons:
     apt:
       packages:
@@ -37,10 +48,14 @@ install:
     - JDK_X64="https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.15%2B10/OpenJDK11U-jdk_x64_linux_hotspot_11.0.15_10.tar.gz"
     - JDK_ARM64="https://github.com/adoptium/temurin11-binaries/releases/download/jdk-11.0.15%2B10/OpenJDK11U-jdk_aarch64_linux_hotspot_11.0.15_10.tar.gz"
     - if test "X$ARCH" = "Xaarch64"; then JDK_URL=$JDK_ARM64; else JDK_URL=$JDK_X64; fi
-    - wget -q $JDK_URL && tar xzf OpenJDK*.tar.gz
-    - mv jdk-11* jdk
+    - if test "X$ARCH" = "Xaarch64"; then JDK_ARCH=aarch64; else JDK_ARCH=x64; fi
+    - if test -n "$JDK_MAJOR"; then JDK_URL="https://api.adoptium.net/v3/binary/latest/$JDK_MAJOR/ga/linux/$JDK_ARCH/jdk/hotspot/normal/eclipse"; fi
+    - wget -q --tries=10 -O OpenJDK-jdk.tar.gz $JDK_URL && tar xzf OpenJDK-jdk.tar.gz
+    - mv jdk-[0-9]* jdk
     - export JAVA_HOME=`pwd`/jdk
-    - wget -q https://mirrors.netix.net/apache/ant/binaries/apache-ant-1.10.12-bin.tar.gz && tar xzf apache-ant-*-bin.tar.gz
+    # archive.apache.org resets connections from Travis intermittently: retry, fail if every attempt fails
+    - ok=0; for i in 1 2 3 4 5 6; do wget -q --tries=10 -c https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.12-bin.tar.gz && { ok=1; break; }; sleep 30; done; test $ok = 1
+    - tar xzf apache-ant-*-bin.tar.gz
     - export ANT_HOME=`pwd`/apache-ant-1.10.12
     - export PATH="$JAVA_HOME/bin:$ANT_HOME/bin:$PATH"
     - java -version
@@ -54,7 +69,7 @@ install:
     - make
     - make install
     - export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$HOME/tmp/apr-build/lib"
-    - git clone -q -b 1.2.x --single-branch https://github.com/apache/tomcat-native.git $HOME/tmp/tomcat-native
+    - git clone -q -b 1.2.35 --single-branch https://github.com/apache/tomcat-native.git $HOME/tmp/tomcat-native
     - cd $HOME/tmp/tomcat-native/native
     - sh buildconf --with-apr=$HOME/tmp/apr
     - ./configure --with-apr=$HOME/tmp/apr --with-java-home=$JAVA_HOME --with-ssl=yes --prefix=$HOME/tmp/tomcat-native-build
@@ -68,6 +83,14 @@ install:
     - echo "test.excludePerformance=true" >> build.properties
     - echo "test.openssl.path=/dev/null/openssl" >> build.properties
     - echo "test.apr.loc=$HOME/tmp/tomcat-native-build/lib" >> build.properties
+    - echo "execute.test.nio=$TEST_NIO" >> build.properties
+    - echo "execute.test.nio2=$TEST_NIO2" >> build.properties
+    - echo "execute.test.apr=$TEST_APR" >> build.properties
+    - if test -n "$TEST_NAME"; then echo "test.name=$TEST_NAME" >> build.properties; fi
+    # Fetch the build/test dependencies up front with retries (same downloads the
+    # test target would do; the Apache/Maven hosts reset connections intermittently)
+    - ok=0; for i in 1 2 3 4 5; do ant -q download-compile download-test-compile download-jacoco && { ok=1; break; }; sleep 30; done; test $ok = 1
+    - bash ./.travis/makeTestCerts.sh
 
 
 script:

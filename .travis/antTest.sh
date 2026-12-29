@@ -31,4 +31,7 @@ RC=$?
         done
     fi
 } > test-failures.log
+# Print the per-connector test totals and the skip report (with reasons) as the
+# last output of the job: ant output above goes to ant-test.log only.
+python3 .travis/testSummary.py output/build/logs
 exit $RC
