@@ -17,6 +17,7 @@
 package org.apache.coyote.http2;
 
 import java.io.IOException;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
@@ -27,6 +28,7 @@ import org.hamcrest.MatcherAssert;
 import org.hamcrest.TypeSafeMatcher;
 
 import org.junit.Assert;
+import org.junit.Assume;
 import org.junit.Test;
 
 import org.apache.catalina.connector.Connector;
@@ -515,6 +517,67 @@ public class TestHttp2Limits extends Http2TestBase {
     public void testPostWithTrailerHeadersSize0() throws Exception{
         doTestPostWithTrailerHeaders(Constants.DEFAULT_MAX_TRAILER_COUNT, 0,
                 FailureMode.CONNECTION_RESET);
+    }
+
+
+    /*
+     * CVE-2024-34750. A stream reset because of excessive (trailer) headers
+     * must be removed from the count of active streams else the connection
+     * uses an infinite timeout and remains open when it should be closed once
+     * the keep-alive timeout expires.
+     */
+    @Test
+    public void testActiveStreamCountAfterTrailerHeadersReset() throws Exception {
+        // With async IO the idle connection is closed by the async read
+        // timeout rather than the keep-alive based connection timeout that
+        // depends on the count of active streams.
+        Assume.assumeFalse("Connection timeout not used with async IO", useAsyncIO);
+
+        enableHttp2();
+
+        http2Protocol.setAllowedTrailerHeaders(TRAILER_HEADER_NAME);
+        http2Protocol.setMaxTrailerCount(0);
+        // Disable overhead protection for window update as it breaks some tests
+        http2Protocol.setOverheadWindowUpdateThreshold(0);
+        http2Protocol.setKeepAliveTimeout(2000);
+
+        configureAndStartWebApplication();
+        openClientConnection();
+        doHttpUpgrade();
+        sendClientPreface();
+        validateHttp2InitialResponse();
+
+        byte[] headersFrameHeader = new byte[9];
+        ByteBuffer headersPayload = ByteBuffer.allocate(128);
+        byte[] dataFrameHeader = new byte[9];
+        ByteBuffer dataPayload = ByteBuffer.allocate(256);
+        byte[] trailerFrameHeader = new byte[9];
+        ByteBuffer trailerPayload = ByteBuffer.allocate(256);
+
+        buildPostRequest(headersFrameHeader, headersPayload, false, dataFrameHeader, dataPayload,
+                null, trailerFrameHeader, trailerPayload, 3);
+
+        writeFrame(headersFrameHeader, headersPayload);
+        writeFrame(dataFrameHeader, dataPayload);
+        writeFrame(trailerFrameHeader, trailerPayload);
+
+        long start = System.nanoTime();
+        boolean goAway = false;
+        try {
+            // Read until the server closes the connection
+            while (!goAway) {
+                output.clearTrace();
+                parser.readFrame(true);
+                goAway = output.getTrace().startsWith("0-Goaway-");
+            }
+        } catch (SocketTimeoutException ste) {
+            Assert.fail("Connection was not closed after the keep-alive timeout");
+        } catch (IOException ioe) {
+            // Connection closed before the GOAWAY frame could be read
+        }
+        long elapsedMillis = (System.nanoTime() - start) / 1000000;
+        Assert.assertTrue("Connection closed after [" + elapsedMillis + "] ms",
+                elapsedMillis < 20000);
     }
 
 
